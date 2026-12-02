@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 
 from . import database as db
+from . import rounds as rounds_svc
 from .models import (
     ChangeIn,
     ChangeOut,
@@ -14,6 +16,11 @@ from .models import (
     CueOut,
     DurationPatch,
     MAX_CHANGES,
+    MeasurementOut,
+    MeasurementIn,
+    RoundOut,
+    RoundCreateIn,
+    RoundSummaryOut,
     ScheduleJobOut,
 )
 from .worker import start_worker
@@ -32,11 +39,22 @@ app = FastAPI(
         "舞台提示补时与单人服装助理换装调度。可在最多三个提示前加整秒补时"
         "（每处上限 0-20 秒），补时顺延该提示及后续提示；最多登记六次换装，"
         "返回总补时最少的安排与每次换装的起止秒；排程期间时长更新会被自动纳入，"
-        "结果发出后数据再变则标记 stale 并提示重排。"
+        "结果发出后数据再变则标记 stale 并提示重排。\n\n"
+        "**实测轮次（中段重走）**：在有解排程下可加多个实测轮次，各轮共用该排程"
+        "保存的提示与换装。首轮全部换装都要实测；舞监可从任一轮选起点提示开新轮"
+        "（未报齐也能开）：返场在起点或之后的换装归新轮重测，离台在起点前会标出"
+        "离台提示；其余换装沿用选中轮次的测量轮号，原轮补报后所有沿用轮次即时可查。"
+        "实测按（轮号, 换装号）填报整秒，同秒重报返回原记录、异秒退回；数据持久化"
+        "在 SQLite 卷中，重启后仍可填报与查询。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(rounds_svc.RoundError)
+async def _round_error_handler(request: Request, exc: rounds_svc.RoundError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
 
 # --------------------------------------------------------------------------- #
@@ -112,6 +130,9 @@ def root() -> dict:
             "per_cue_cap_max": 20,
             "max_changes": MAX_CHANGES,
             "extra_unit": "whole seconds",
+            "measurement_rounds": "feasible schedules only; round 1 measures every change; "
+            "later rounds re-measure changes whose return_cue >= start_cue and inherit "
+            "the rest from the selected round",
         },
     }
 
@@ -257,3 +278,112 @@ def get_schedule(job_id: int) -> ScheduleJobOut:
                 detail=f"排程任务 #{job_id} 不存在。",
             )
     return _job_to_out(row)
+
+
+# --------------------------------------------------------------------------- #
+# measurement rounds（实测轮次：中段重走沿用前段换装实测）
+# --------------------------------------------------------------------------- #
+@app.get("/api/rounds", response_model=list[RoundSummaryOut], tags=["rounds"])
+def list_all_rounds() -> list[dict]:
+    """列出所有排程下的实测轮次（含各轮负责/已报/待测计数）。"""
+    with db.connect() as conn:
+        return rounds_svc.list_all_round_summaries(conn)
+
+
+@app.get(
+    "/api/schedules/{schedule_id}/rounds",
+    response_model=list[RoundSummaryOut],
+    tags=["rounds"],
+)
+def list_rounds(schedule_id: int) -> list[dict]:
+    """列出某份排程下的全部实测轮次（按轮号升序）。"""
+    with db.connect() as conn:
+        return rounds_svc.list_round_summaries(conn, schedule_id)
+
+
+@app.post(
+    "/api/schedules/{schedule_id}/rounds",
+    response_model=RoundOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["rounds"],
+    summary="给有解排程加一轮实测（首轮全测；其后按起点分类重测/沿用）",
+)
+def create_round(schedule_id: int, payload: RoundCreateIn) -> dict:
+    """创建实测轮次。
+
+    - 第 1 轮：请求体留空或只给 ``start_cue=1``；排程保存的每次换装都由首轮
+      负责实测。
+    - 第 2 轮起：传 ``source_round_no``（舞监选中的轮次）与 ``start_cue``
+      （从该轮提示中选的中段起点提示号；省略时沿用选中轮的起点）。即使选中轮
+      实测未报齐也允许创建。
+    - 返场提示 ``return_cue >= start_cue`` 的换装归新轮重测；离台提示
+      ``exit_cue < start_cue`` 时返回项里带 ``exit_marker`` 标出离台提示。
+      其余换装沿用选中轮次的根测量轮号，原轮补报后本侧自动可见。
+    """
+    with db.write_lock(), db.connect() as conn:
+        round_id = rounds_svc.create_round(
+            conn,
+            schedule_id,
+            payload.start_cue,
+            payload.source_round_no,
+        )
+        conn.commit()
+        view = rounds_svc.build_round_view(conn, round_id)
+    return view
+
+
+@app.get(
+    "/api/schedules/{schedule_id}/rounds/{round_no}",
+    response_model=RoundOut,
+    tags=["rounds"],
+    summary="凭轮号查每次换装的测量轮次与秒数（未报标为待测）",
+)
+def get_round(schedule_id: int, round_no: int) -> dict:
+    """返回一轮的完整测量视图。
+
+    每个换装项给出 ``measurement_round_no``（实测所属轮号）、``seconds``
+    （实测整秒；未报为 null）与 ``status``/``status_text``（pending/待测）。
+    沿用项的秒数实时解析自根测量轮，原轮补报后立即反映。
+    """
+    with db.connect() as conn:
+        return rounds_svc.get_round_by_no_view(conn, schedule_id, round_no)
+
+
+@app.put(
+    "/api/schedules/{schedule_id}/rounds/{round_no}/measurements/{change_no}",
+    response_model=MeasurementOut,
+    tags=["rounds"],
+    summary="按轮号+换装号填报实测整秒（同秒重报返回原记录，异秒退回）",
+)
+def report_round_measurement(
+    schedule_id: int,
+    round_no: int,
+    change_no: int,
+    payload: MeasurementIn,
+) -> MeasurementOut:
+    """填报一次换装的实测整秒。
+
+    只接受该轮负责测量的换装；对沿用项（非本轮负责）返回 409 并指明应去哪个
+    轮补报。同一（轮, 换装）首次填报后固化：相同秒数重报返回原记录
+    （``replayed=true``），不同秒数返回 409 且原记录不变。
+    """
+    with db.write_lock(), db.connect() as conn:
+        result = rounds_svc.report_measurement(
+            conn,
+            schedule_id,
+            round_no,
+            change_no,
+            payload.seconds,
+        )
+        conn.commit()
+        item = result["item"]
+        owning_round = result["round"]
+        return MeasurementOut(
+            schedule_id=schedule_id,
+            round_no=int(owning_round["round_no"]),
+            change_no=int(item["change_no"]),
+            actor=item["actor"],
+            seconds=int(item["measured_seconds"]),
+            reported_at=item["reported_at"],
+            replayed=bool(result["replayed"]),
+        )

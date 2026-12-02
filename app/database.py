@@ -47,6 +47,37 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- 实测轮次：挂在一份有解排程（schedule_jobs）之下，轮号在同一排程内从 1 递增。
+CREATE TABLE IF NOT EXISTS measure_rounds (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    schedule_id      INTEGER NOT NULL REFERENCES schedule_jobs(id) ON DELETE CASCADE,
+    round_no         INTEGER NOT NULL,
+    source_round_id  INTEGER REFERENCES measure_rounds(id) ON DELETE SET NULL,
+    start_cue        INTEGER NOT NULL,
+    created_at       TEXT    NOT NULL,
+    UNIQUE(schedule_id, round_no)
+);
+-- 每个轮次对排程快照中的每次换装都有一条测量项：
+--   responsible=1 且 owner_item_id IS NULL：本轮负责实测，measured_seconds 填在本行；
+--   responsible=0：沿用项，owner_item_id 指向根测量项（跨轮引用，原轮补报后自动可见）。
+CREATE TABLE IF NOT EXISTS measure_items (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id         INTEGER NOT NULL REFERENCES measure_rounds(id) ON DELETE CASCADE,
+    schedule_id      INTEGER NOT NULL REFERENCES schedule_jobs(id) ON DELETE CASCADE,
+    change_no        INTEGER NOT NULL,
+    actor            TEXT    NOT NULL,
+    exit_cue         INTEGER NOT NULL,
+    return_cue       INTEGER NOT NULL,
+    responsible      INTEGER NOT NULL CHECK (responsible IN (0, 1)),
+    owner_item_id    INTEGER REFERENCES measure_items(id) ON DELETE CASCADE,
+    measured_seconds INTEGER CHECK (measured_seconds IS NULL OR measured_seconds >= 0),
+    reported_at      TEXT,
+    UNIQUE(round_id, change_no)
+);
+CREATE INDEX IF NOT EXISTS idx_measure_rounds_schedule
+    ON measure_rounds(schedule_id, round_no);
+CREATE INDEX IF NOT EXISTS idx_measure_items_round ON measure_items(round_id);
+CREATE INDEX IF NOT EXISTS idx_measure_items_owner ON measure_items(owner_item_id);
 """
 
 
@@ -232,3 +263,129 @@ def list_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         "FROM schedule_jobs ORDER BY id"
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# measurement rounds（实测轮次）
+# --------------------------------------------------------------------------- #
+def insert_round(
+    conn: sqlite3.Connection,
+    schedule_id: int,
+    round_no: int,
+    source_round_id: int | None,
+    start_cue: int,
+) -> int:
+    cur = conn.execute(
+        "INSERT INTO measure_rounds(schedule_id, round_no, source_round_id, start_cue, "
+        "created_at) VALUES (?, ?, ?, ?, ?)",
+        (schedule_id, round_no, source_round_id, start_cue, now_iso()),
+    )
+    return int(cur.lastrowid)
+
+
+def get_round(conn: sqlite3.Connection, round_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM measure_rounds WHERE id = ?", (round_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_round_by_no(
+    conn: sqlite3.Connection, schedule_id: int, round_no: int
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM measure_rounds WHERE schedule_id = ? AND round_no = ?",
+        (schedule_id, round_no),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_rounds(conn: sqlite3.Connection, schedule_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM measure_rounds WHERE schedule_id = ? ORDER BY round_no",
+        (schedule_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_all_rounds(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM measure_rounds ORDER BY schedule_id, round_no"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def insert_item(
+    conn: sqlite3.Connection,
+    *,
+    round_id: int,
+    schedule_id: int,
+    change_no: int,
+    actor: str,
+    exit_cue: int,
+    return_cue: int,
+    responsible: bool,
+    owner_item_id: int | None,
+) -> int:
+    cur = conn.execute(
+        "INSERT INTO measure_items(round_id, schedule_id, change_no, actor, exit_cue, "
+        "return_cue, responsible, owner_item_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            round_id,
+            schedule_id,
+            change_no,
+            actor,
+            exit_cue,
+            return_cue,
+            1 if responsible else 0,
+            owner_item_id,
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def get_item(
+    conn: sqlite3.Connection, round_id: int, change_no: int
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM measure_items WHERE round_id = ? AND change_no = ?",
+        (round_id, change_no),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_item_by_id(conn: sqlite3.Connection, item_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM measure_items WHERE id = ?", (item_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_items_for_round(conn: sqlite3.Connection, round_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM measure_items WHERE round_id = ? ORDER BY id", (round_id,)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_item_measurement(
+    conn: sqlite3.Connection, item_id: int, seconds: int, reported_at: str
+) -> None:
+    conn.execute(
+        "UPDATE measure_items SET measured_seconds = ?, reported_at = ? WHERE id = ?",
+        (seconds, reported_at, item_id),
+    )
+
+
+def round_item_stats(conn: sqlite3.Connection, round_id: int) -> dict[str, int]:
+    row = conn.execute(
+        "SELECT COUNT(*) AS total, "
+        "COALESCE(SUM(responsible), 0) AS responsible_count, "
+        "COALESCE(SUM(CASE WHEN responsible = 1 AND measured_seconds IS NOT NULL "
+        "THEN 1 ELSE 0 END), 0) AS reported_count "
+        "FROM measure_items WHERE round_id = ?",
+        (round_id,),
+    ).fetchone()
+    stats = dict(row)
+    stats["pending_count"] = int(stats["responsible_count"]) - int(stats["reported_count"])
+    return stats

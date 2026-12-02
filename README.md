@@ -22,6 +22,49 @@
   自动按最新数据重算；结果发出之后数据再变，GET 会把该任务标记为 `stale`
   并提示重新排程。
 
+## 实测轮次（联排中段重走，沿用前段换装实测）
+
+一份**有解（`feasible`）排程**保存了当时的整套提示与换装快照；可在其下添加
+多个**实测轮次**（轮号在该排程内从 1 递增），各轮都使用这份排程保存的提示和
+换装，不随全局提示/换装后来的增删改而变化。
+
+- **首轮全测**：第 1 轮的每一次换装都由首轮负责实测，建轮时全部为 `待测`。
+- **从任一轮选提示开新轮**：`POST /api/schedules/{id}/rounds` 传
+  `source_round_no`（选中的轮次）与 `start_cue`（从中选的起点提示号，省略时
+  沿用选中轮起点）。即使选中轮的实测未报齐也能开新轮，没有完整性门槛。
+- **中段分类**（对排程快照中的每次换装）：
+  - `return_cue >= start_cue`（返场在起点或之后）：归新轮**重测**，测量记录
+    落在新轮自己的项上；若同时 `exit_cue < start_cue`（离台在起点前），该项
+    返回 `exit_before_start=true` 与 `exit_marker` 文案，**明确标出离台提示号**
+    （结构化字段 `exit_cue` 也在）。
+  - 其余换装（`return_cue < start_cue`）：新轮不负责，**沿用选中轮次里的测量
+    轮号**。沿用项以根测量项引用存储，查询时实时解析到真正出秒数的轮次；
+    原轮之后补报，所有沿用它的轮次（含跨轮传递沿用）立刻可查到。
+- **填报规则**：`PUT .../rounds/{round_no}/measurements/{change_no}`，体
+  `{"seconds": <整秒>}`，按（轮号, 换装号）填报；只收该轮负责测的项目，对沿用
+  项填报返回 409 并提示应去哪个轮补报。首次填报后固化：**相同秒数重报返回
+  原记录**（响应 `replayed=true`），**秒数不同返回 409 退回**且原记录不变。
+- **查询**：`GET .../rounds/{round_no}` 返回每次换装的 `measurement_round_no`
+  （测量轮次）、`seconds`（未报为 `null`）、`status`/`status_text`
+  （`pending`/`待测`、`measured`/`已实测`）、是否本轮负责、是否沿用、离台
+  标注，以及与排程计划时长的对照 `planned_seconds`。`GET .../rounds` 与
+  `GET /api/rounds` 给轮次与负责/已报/待测计数。
+- **持久化**：轮次与测量项在 SQLite 新表 `measure_rounds` / `measure_items`
+  中，随命名卷 `rehearsal-data` 保存；`docker compose restart` 或重建容器后
+  仍可查询与补报（建表为 `CREATE TABLE IF NOT EXISTS`，旧库自动升级）。
+
+手动试跑（先 `docker compose up --build`，或本地起 uvicorn）：
+
+```bash
+scripts/rounds_demo.sh                # 默认 http://127.0.0.1:8000
+# 完整演示：6 提示 4 换装的有解排程 → 首轮留 A 待测 → 从第1轮提示4开第2轮
+# （分类+离台标注）→ 第2轮重测 → 沿用项填报 409 / 同秒重报 / 异秒退回
+# → 旧轮补报 A=7s 传播到第2、3轮 → 从第2轮提示5开第3轮验证传递沿用
+```
+
+也可直接打开 `http://localhost:8000/docs`，在 `rounds` 标签分组下按脚本输出的
+排程号/轮号/换装号用 “Try it out” 手工走一遍中段重走与旧轮补报。
+
 ## 技术栈
 
 - FastAPI + Pydantic v2，SQLite（WAL 模式，单文件，位于 `/data/rehearsal.db`）
@@ -56,6 +99,11 @@ docker compose up --build
 | POST | `/api/schedules` | 提交排程（202，返回任务 id，后台计算） |
 | GET | `/api/schedules/{id}` | 取排程结果与 `stale`/重排提示 |
 | GET | `/api/schedules` | 任务列表 |
+| GET | `/api/rounds` | 全部排程下的实测轮次列表与进度计数 |
+| GET | `/api/schedules/{id}/rounds` | 某份排程的实测轮次列表 |
+| POST | `/api/schedules/{id}/rounds` | 给有解排程加一轮（首轮全测；其后 `source_round_no`+`start_cue` 开新轮） |
+| GET | `/api/schedules/{id}/rounds/{round_no}` | 凭轮号查每次换装的测量轮次/秒数（未报标待测、离台标注） |
+| PUT | `/api/schedules/{id}/rounds/{round_no}/measurements/{change_no}` | 按轮号+换装号填报实测整秒（同秒重报返回原记录，异秒 409 退回） |
 
 排程结果字段：
 
@@ -79,25 +127,34 @@ REHEARSAL_DB=/tmp/rehearsal.db pytest
 scripts/demo.sh overlap   # 两次换装撞时 → 最小补时与不重叠起止秒
 scripts/demo.sh update    # 排程进行中 PATCH 时长 → 按新时长出结果（需 JOB_DELAY>0）
 scripts/demo.sh stale     # 结果发出后改时长 → stale 标记 + 重新排程
+scripts/rounds_demo.sh    # 实测轮次：中段重走分类/离台标注、旧轮补报传播、幂等与退回、跨轮沿用
 ```
 
 ## 目录
 
 ```
 app/
-  main.py        FastAPI 路由与校验
+  main.py        FastAPI 路由与校验（含实测轮次路由）
   scheduler.py   补时/换装调度核心（穷举 + 剪枝）
+  rounds.py      实测轮次业务层：建轮分类、根测量沿用链、填报幂等/退回、视图解析
   worker.py      后台排程 worker，发出前版本复查
-  database.py    SQLite 建表、版本号与 CRUD
-  models.py      Pydantic 模型与常量
-tests/           23 个测试（含暴力参照实现、并发更新端到端）
-scripts/demo.sh  三类规定场景的手动实测脚本
+  database.py    SQLite 建表、版本号、CRUD（含 measure_rounds/measure_items）
+  models.py       Pydantic 模型与常量
+tests/           30 个测试（调度器暴力参照、并发更新端到端、实测轮次全规则端到端）
+scripts/demo.sh        三类规定场景的手动实测脚本
+scripts/rounds_demo.sh 中段重走 + 旧轮补报的实测轮次手动试跑脚本
 ```
 
 ## 已知约束 / 余项
 
 - Compose 以单进程单 worker 线程运行；若横向扩多进程，需把任务领取改成
-  行级锁/队列（当前多进程会重复领取同一任务）。
+  行级锁/队列（当前多进程会重复领取同一任务）。实测轮次写路径同样依赖进程内
+  写锁与单 SQLite 文件，多进程部署时需一并改为带认领的事务。
 - 搜索规模受“最多 3 个补时点、最多 6 次换装（720 个顺序）”约束，常规规模
   毫秒级；提示/换装上限放宽后需要改为约束规划求解器。
 - 时间均为相对开场的整数秒轴，不处理时钟时区问题。
+- 实测秒数目前只用于轮次记录与跨轮沿用查询，**尚未**把实测时长回灌调度器
+  自动重排；实测记录按需求只允许首次填报、同秒重报返回原记录、异秒退回，
+  如需勘误/改测流程，需要另加带权限的更正接口。
+- 轮次挂在排程快照上：之后全局提示/换装被替换或删除不影响历史轮次；但同一
+  排程快照内的换装号即当时的 `changes.id`，跨排程不保证连续。
